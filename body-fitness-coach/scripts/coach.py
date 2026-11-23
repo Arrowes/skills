@@ -1111,7 +1111,7 @@ def xunji_snapshot(day: date, weekly: bool = False) -> dict[str, Any]:
             training.append(
                 post_json(
                     "https://trains.xunjiapp.cn/api_trains_for_llm_v2",
-                    {"schema_version": "train_open_api_v2", "datestr": target.isoformat(), "include_full_data": False},
+                    {"schema_version": "train_open_api_v2", "datestr": target.isoformat(), "include_full_data": True},
                     "xunji_train_key",
                 )
             )
@@ -1357,20 +1357,25 @@ MI_CARDIO = {
 }
 
 
-def mi_workouts_for_day(mi: dict[str, Any], day: date) -> list[dict[str, Any]]:
+def fitness_workouts(mi: dict[str, Any]) -> list[dict[str, Any]]:
     workouts = mi.get("data", {}).get("query_workouts", {}).get("data", {}).get("workouts", [])
+    return [w for w in workouts if isinstance(w, dict) and str(w.get("activity_type", "")).lower() not in {"esports", "esport"}]
+
+
+def mi_workouts_for_day(mi: dict[str, Any], day: date) -> list[dict[str, Any]]:
+    workouts = fitness_workouts(mi)
     return [
         workout for workout in workouts
         if isinstance(workout, dict)
         and workout.get("workout_id")
-        and workout.get("activity_type") in MI_CARDIO
+        and workout.get("activity_type") in (*MI_CARDIO, "strength_training", "free_training")
         and _record_date(workout.get("start_at")) == day
     ]
 
 
 def workout_brief(mi: dict[str, Any], day: date, free_label: str = "自由活动") -> str:
     parts = []
-    workouts = mi.get("data", {}).get("query_workouts", {}).get("data", {}).get("workouts", [])
+    workouts = fitness_workouts(mi)
     for workout in workouts:
         if not isinstance(workout, dict) or _record_date(workout.get("start_at")) != day:
             continue
@@ -1408,7 +1413,7 @@ def daily_training_recommendation(today: date, mi: dict[str, Any], xunji: dict[s
         reason = "睡眠不足" if isinstance(sleep, (int, float)) and sleep < 360 else "静息心率较近期基线偏高"
         return f"建议休息或轻松步行/拉伸，保持低强度；{reason}，今天优先恢复"
 
-    workouts = mi.get("data", {}).get("query_workouts", {}).get("data", {}).get("workouts", [])
+    workouts = fitness_workouts(mi)
     recent_workouts = [
         workout for workout in workouts
         if isinstance(workout, dict)
@@ -1462,6 +1467,8 @@ def next_week_training_plan(mi: dict[str, Any], xunji: dict[str, Any], next_day:
 def weekly_workout_breakdown(workouts: list[dict[str, Any]]) -> str:
     grouped: dict[str, dict[str, float]] = {}
     for workout in workouts:
+        if str(workout.get("activity_type", "")).lower() in {"esports", "esport"}:
+            continue
         activity_type = str(workout.get("activity_type") or "未分类运动")
         label = MI_CARDIO.get(activity_type, ("", "", "自由训练" if activity_type == "free_training" else activity_type))[2]
         values = grouped.setdefault(label, {"count": 0, "minutes": 0, "distance": 0, "calories": 0})
@@ -1522,7 +1529,33 @@ def xunji_cardio_record(workout: dict[str, Any], day: date) -> dict[str, Any]:
     }
 
 
-def sync_mi_workouts(mi: dict[str, Any], day: date) -> str:
+def mi_timed_record(workout: dict[str, Any], day: date) -> dict[str, Any]:
+    label = "力量训练" if workout["activity_type"] == "strength_training" else "自由训练"
+    return {
+        "datestr": day.isoformat(), "title": f"小米运动 {label}",
+        "start": _epoch_ms(workout["start_at"]), "end": _epoch_ms(workout["end_at"]),
+        "note": "来自小米运动健康；仅记录实测时段和时长，未提供动作、重量或组数。",
+        "movements": [{"name": label, "exetype": "time",
+                       "sets": [{"time": round(workout["duration_minutes"] * 60), "done": True}]}],
+    }
+
+
+def mi_training_conflict(workout: dict[str, Any], trains: list[dict[str, Any]]) -> bool:
+    """Unknown times on a non-cardio session require manual review."""
+    start, end = _epoch_ms(workout["start_at"]), _epoch_ms(workout["end_at"])
+    for train in trains:
+        a, b = train.get("start"), train.get("end")
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and 0 < a < b:
+            if start < b + 10 * 60000 and end > a - 10 * 60000:
+                return True
+        else:
+            moves = train.get("movements", [])
+            if not moves or not all(isinstance(m, dict) and m.get("cardio") is True for m in moves):
+                return True
+    return False
+
+
+def sync_mi_workouts(mi: dict[str, Any], day: date, training_snapshot: list | None = None) -> str:
     since = meta_get("mi_workout_sync_since")
     if not since or day < date.fromisoformat(since):
         return "not_enabled_for_day"
@@ -1536,11 +1569,51 @@ def sync_mi_workouts(mi: dict[str, Any], day: date) -> str:
         return "none"
     if len(workouts) > 4:
         return "too_many"
-    records = [xunji_cardio_record(workout, day) for workout in workouts]
-    rid = request_id("cardio", day.isoformat(), [workout["workout_id"] for workout in workouts])
+    # Preserve old cardio receipts; new receipts identify individual source workouts.
+    cardio = [w for w in workouts if w["activity_type"] in MI_CARDIO]
+    old_rid = request_id("cardio", day.isoformat(), [w["workout_id"] for w in cardio])
     with db() as conn:
-        if conn.execute("select 1 from writes where request_id=? and status='ok'", (rid,)).fetchone():
-            return "already_synced"
+        old_synced = conn.execute("select 1 from writes where request_id=? and status='ok'", (old_rid,)).fetchone()
+        pending = []
+        for workout in workouts:
+            wid = request_id("mi-workout", day.isoformat(), workout["workout_id"])
+            if (old_synced and workout["activity_type"] in MI_CARDIO) or conn.execute(
+                "select 1 from writes where request_id=? and status='ok'", (wid,)
+            ).fetchone():
+                continue
+            pending.append((wid, workout))
+    if not pending:
+        return "already_synced"
+    trains = []
+    if any(w["activity_type"] not in MI_CARDIO for _, w in pending):
+        existing = next((entry for entry in training_snapshot or []
+                         if isinstance(entry, dict) and entry.get("success") is not False
+                         and isinstance(entry.get("res"), dict)
+                         and entry["res"].get("datestr") == day.isoformat()
+                         and isinstance(entry["res"].get("trains"), list)
+                         and entry["res"].get("include_full_data") is True), None)
+        if existing is None:
+            existing = post_json(
+                "https://trains.xunjiapp.cn/api_trains_for_llm_v2",
+                {"schema_version": "train_open_api_v2", "datestr": day.isoformat(), "include_full_data": True},
+                "xunji_train_key",
+            )
+        if existing.get("success") is False or not isinstance(existing.get("res"), dict) or not isinstance(existing["res"].get("trains"), list):
+            raise RuntimeError("无法核实训记当天记录，暂缓同步：" + json.dumps(compact_data(existing), ensure_ascii=False)[:1500])
+        trains = _day_trains(existing)
+    accepted, records = [], []
+    for wid, workout in pending:
+        timed = workout["activity_type"] not in MI_CARDIO
+        if timed and mi_training_conflict(workout, trains):
+            continue
+        record = mi_timed_record(workout, day) if timed else xunji_cardio_record(workout, day)
+        accepted.append(wid)
+        records.append(record)
+        trains.append(record)
+    if not records:
+        return "duplicate_or_uncertain"
+    rid = request_id("mi-batch", day.isoformat(), accepted)
+    # This endpoint ignores dry_run=True: never call it for previews.
     result = post_json(
         "https://trains.xunjiapp.cn/api_upsert_trains_for_llm_v2",
         {"schema_version": "train_open_api_v2", "client_request_id": rid, "dry_run": False, "include_full_data": False, "res": records},
@@ -1550,6 +1623,8 @@ def sync_mi_workouts(mi: dict[str, Any], day: date) -> str:
         raise RuntimeError(f"训记运动写入失败：{result.get('res', 'unknown')}")
     with db() as conn:
         conn.execute("insert or replace into writes(request_id,status,response) values(?,?,?)", (rid, "ok", json.dumps(compact_data(result), ensure_ascii=False)))
+        for wid in accepted:
+            conn.execute("insert or replace into writes(request_id,status,response) values(?,?,?)", (wid, "ok", json.dumps({"batch": rid})))
     return f"written:{len(records)}"
 
 
@@ -1853,12 +1928,12 @@ def weekly_summary(mi: dict[str, Any], xunji: dict[str, Any], start: date, end: 
     previous_resting = numbers(previous_overviews, "heart", "resting_bpm")
     workouts = [
         workout
-        for workout in mi.get("data", {}).get("query_workouts", {}).get("data", {}).get("workouts", [])
+        for workout in fitness_workouts(mi)
         if isinstance(workout, dict) and (record_day := _record_date(workout.get("start_at"))) and start <= record_day <= end
     ]
     previous_workouts = [
         workout
-        for workout in mi.get("data", {}).get("query_workouts", {}).get("data", {}).get("workouts", [])
+        for workout in fitness_workouts(mi)
         if isinstance(workout, dict) and (record_day := _record_date(workout.get("start_at"))) and start - timedelta(days=7) <= record_day < start
     ]
     workout_minutes = sum(float(workout.get("duration_minutes", 0) or 0) for workout in workouts if isinstance(workout.get("duration_minutes"), (int, float)))
@@ -1939,8 +2014,33 @@ def yesterday_trained(context: list[str] | None) -> bool:
     )
 
 
+def training_load_summary(xunji: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep logged loads and completion evidence; omit IDs and catalog metadata."""
+    result = []
+    for day in xunji.get("training", []):
+        for train in _day_trains(day):
+            entry = {"date": train.get("datestr") or day.get("res", {}).get("datestr"), "title": train.get("title") or train.get("name"), "movements": []}
+            if isinstance(train.get("start"), (int, float)) and isinstance(train.get("end"), (int, float)) and train["end"] >= train["start"]:
+                entry["duration_minutes"] = round((train["end"] - train["start"]) / 60000, 1)
+            for move in train.get("movements", train.get("moves", [])):
+                if not isinstance(move, dict):
+                    continue
+                grouped = {}
+                for item in move.get("sets", []):
+                    if not isinstance(item, dict):
+                        continue
+                    row = {key: item[key] for key in ("weight", "unit", "reps", "leftWeight", "selfWeight", "rpe", "setType") if key in item and item[key] not in (None, "")}
+                    row["done"] = next((item[k] for k in ("done", "completed", "isDone", "is_completed") if k in item), None)
+                    identity = json.dumps(row, sort_keys=True, ensure_ascii=False)
+                    grouped.setdefault(identity, {**row, "set_count": 0})["set_count"] += 1
+                entry["movements"].append({"name": move.get("name") or move.get("movementName"), "exetype": move.get("exetype", ""), "difficulty": move.get("difficulty", ""), "sets": list(grouped.values()), "truncated": bool(move.get("truncated"))})
+            entry["truncated"] = bool(train.get("truncated") or day.get("res", {}).get("truncated"))
+            result.append(entry)
+    return result
+
+
 def advice_prompt(mi: dict[str, Any], xunji: dict[str, Any], weekly: bool = False, context: list[str] | None = None) -> str:
-    payload = {"summary": context or [], "weekly": weekly, "yesterday_trained": yesterday_trained(context) if not weekly else False}
+    payload = {"report_date": date.today().isoformat(), "summary": context or [], "training_details": training_load_summary(xunji), "weekly": weekly, "yesterday_trained": yesterday_trained(context) if not weekly else False}
     if weekly:
         format_rule = (
             "结合本周事实和可用环比，用恢复、训练、营养三个标签各写1至2句，最后必须再写模板判断，总计不超过360个汉字；"
@@ -1952,24 +2052,32 @@ def advice_prompt(mi: dict[str, Any], xunji: dict[str, Any], weekly: bool = Fals
         )
     else:
         format_rule = (
-            "结合昨日状态和今日安排给出行动建议。若yesterday_trained为true，写2至3句、不超过220个汉字："
-            "先根据可用的项目、时长、心率、训练量和完成度评价昨日训练的负荷、刺激或质量，再结合睡眠、静息心率、活动和饮食判断恢复，最后给出今天的强度、训练量或恢复方向；"
-            "若yesterday_trained为false，只给1至2句、不超过120个汉字。"
-            "必须综合权衡身体变化、睡眠与恢复、活动、训练完成度和饮食数据；"
-            "不设分项标题，不机械复述summary中的数据和今日训练内容。"
-            "今日训练项目已由程序根据近7天运动与恢复数据生成；不得改成其他项目，不得列具体动作、组数或次数，只能补充强度、恢复或休息建议。"
+            "只给今天用得上的建议，2至3句、最多220个汉字，不写训练复盘或数据缺口清单，不设分项标题。"
+            "第一优先是今日可执行行动：按summary的今日项目给出开始训练或恢复的具体下一步，语气积极、不羞辱或制造焦虑。"
+            "结合training_details的日期、训练部位、实际负荷和完成标记，必要时温和提醒近期覆盖不足的部位；"
+            "只能依据可见记录计算间隔，近7天没记录就说近7天未见记录，不得编造上次训练日期。"
+            "禁止声称已错过固定的超量恢复最佳窗口、超过几天就白练或必须赶紧补练；恢复速度因人和训练量而异。"
+            "第二优先是一个匹配今日项目的实用动作要点或常见错误纠正，可以点名一个动作，例如稳定姿势、控制回程、呼吸或避免代偿；"
+            "这只是技术提示，不改动训练模板，不开完整动作清单或组次处方。今日休息时改给主动恢复技巧，不催练昨日同一部位。"
+            "还有篇幅且确有需要时，再选一条与当前饮食缺口或恢复相关的饮食/健康小知识，并转成具体做法；不要每天把各类知识全部塞进来或泛泛说多喝水。"
+            "综合睡眠、恢复、训练和营养后再选最有价值的建议；不机械复述昨日时长、心率、勾选率或营养数字。"
+            "不因缺少某个基线而整段讨论无法判断；只有确实改变当前行动时才简短说明不确定性。"
+            "summary中的今日训练方向保持不变；未勾选不等于没做，不催补未勾选组。"
         )
     return (
         "请以专业健身教练和营养师的综合视角，根据下面聚合数据给出中文建议，不做医疗诊断。"
         + format_rule +
         "数据缺失时不得臆测；出现持续疼痛、肿胀、麻木、无力或胸部不适时建议寻求专业帮助。"
         "summary 是已校验的日报事实，不得与其中的今日训练安排冲突。"
+        "training_details 是训记的逐动作负荷记录，相同组已按set_count合并；有重量和次数时不得笼统称缺少这些数据。"
+        "done=false仅说明未勾选完成，不等于确认没练；应明确区分记录值与确认完成值。exetype=help表示辅助重量，不能把辅助重量增加解释成自身负荷增加。"
+        "重量是用户原始记录，单侧、双侧、哑铃和器械计重口径未确认时不要自行翻倍或跨器械比较总吨位。"
         "不要输出身心健康或情绪压力项目。\n" + json.dumps(payload, ensure_ascii=False)
     )
 
 
-DAILY_FALLBACK_ADVICE = "按今日推荐项目量力训练；优先补足睡眠、蛋白质和饮水，疲劳明显则减量或休息。"
-DAILY_TRAINING_FALLBACK_ADVICE = "昨日训练已形成有效刺激；今天结合睡眠、静息心率和酸痛判断恢复，状态正常可按推荐项目保持中等强度，疲劳明显则减量或休息。"
+DAILY_FALLBACK_ADVICE = "按卡片中的今日项目开始，先做轻量热身，再根据动作稳定性决定强度；记录实际完成的组次，方便下次比较。若安排休息，轻松步行即可，不必补赶训练量。"
+DAILY_TRAINING_FALLBACK_ADVICE = "按卡片中的今日方向安排活动，不用补赶昨日未勾选的组。把蛋白质分散到三餐，优先用正餐补足当天目标；若今天训练，先用轻重量检查动作是否稳定。"
 WEEKLY_FALLBACK_ADVICE = "恢复：按本周睡眠与静息心率继续观察，异常不只看单日。训练：执行卡片中的2–3次项目安排并记录负荷和RPE。营养：至少记录6天，再按目标检查蛋白质与总热量。模板判断：保持现有模板库；缺少连续负荷与完成度证据。"
 
 
@@ -2046,7 +2154,7 @@ def model_advice(config: dict[str, Any], mi: dict[str, Any], xunji: dict[str, An
                     answer = output.read_text(encoding="utf-8").strip()
                     if answer:
                         meta_set("last_model_error", "")
-                        return trim_advice(answer, 360 if weekly else 220 if trained else 120)
+                        return trim_advice(answer, 360 if weekly else 220)
                 last_reason = "process_failed"
                 last_exit_code = completed.returncode
                 last_output_present = output.exists()
@@ -2077,6 +2185,10 @@ def send_report(config: dict[str, Any], title: str, lines: list[str], identity: 
     sent = run_process(base + ["--msg-type", "interactive", "--content", card], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     if sent.returncode == 0:
         return True
+    (DATA_DIR / "last-report-send-error.json").write_text(json.dumps({
+        "time": datetime.now().astimezone().isoformat(), "exit_code": sent.returncode,
+        "stdout": sent.stdout, "stderr": sent.stderr,
+    }, ensure_ascii=False), encoding="utf-8")
     if card_override is not None:
         return False  # A text fallback is not a working meal form.
     text = title + "\n" + "\n".join(f"- {line}" for line in lines)
@@ -2112,9 +2224,13 @@ def run_daily(force: bool = False, dry_run: bool = False) -> int:
     if not dry_run:
         cache_xunji_nutrition_targets(xunji.get("diet", {}))
         try:
-            sync_status = sync_mi_workouts(mi, today - timedelta(days=1))
+            sync_status = sync_mi_workouts(mi, today - timedelta(days=1), xunji.get("training", []))
         except Exception as exc:
             sync_status = f"error:{type(exc).__name__}"
+            (DATA_DIR / "last-mi-sync-error.json").write_text(json.dumps({
+                "time": datetime.now().astimezone().isoformat(), "day": str(today - timedelta(days=1)),
+                "type": type(exc).__name__, "detail": str(exc),
+            }, ensure_ascii=False), encoding="utf-8")
     if missed and not dry_run:
         send_report(config, "补发日报", [f"电脑关闭期间缺少 {len(missed)} 天日报", f"日期：{missed[0]} 至 {missed[-1]}", "数据已在本次启动后重新同步"], request_id("catchup", today.isoformat(), [str(d) for d in missed]))
     lines = local_summary(mi, xunji, today)

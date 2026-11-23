@@ -9,6 +9,7 @@ import math
 import re
 import sys
 import tempfile
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -23,10 +24,8 @@ def choice_title(foods: list, index: int) -> str:
     names = []
     for food in foods:
         name = re.sub(r"（[^）]*）|\([^)]*\)", "", food["name"]).strip()
-        for keyword in ("蛋白粉", "燕麦", "牛奶", "坚果", "米饭"):
-            if keyword in name:
-                name = keyword
-                break
+        # Only shorten exact aliases; composite dishes must keep their names.
+        name = {"鲜牛奶": "牛奶", "纯牛奶": "牛奶", "燕麦片": "燕麦"}.get(name, name)
         names.append(name)
     title = "＋".join(names)
     return f"{index + 1} · {title}"
@@ -70,7 +69,7 @@ def history_choices(diet: dict, today: date) -> dict:
             for meal, values in groups.items()}
 
 
-def other_choices(diet: dict) -> list:
+def other_choices(diet: dict, today: date | None = None) -> list:
     found = {}
     days = sorted(diet.get("res", {}).get("days", []), key=lambda d: str(d.get("date") or d.get("datestr") or ""), reverse=True)
     for day in days:
@@ -83,7 +82,20 @@ def other_choices(diet: dict) -> list:
                     food = {key: copy.deepcopy(raw[key]) for key in ("name", "ntr")}
                     food.update(amount=amount, unit=unit)
                     found[kind] = {"id": kind, "label": label, "foods": [food]}
-    return [found[kind] for kind in ("protein", "milk") if kind in found]
+    result = [found[kind] for kind in ("protein", "milk") if kind in found]
+    snack_days = []
+    for day in days:
+        for meal in ("morning-added", "noon-added", "night-added"):
+            records = [{**raw, "meal_type": "dinner"} for raw in day.get("foods", {}).get("records", [])
+                       if raw.get("meal_type") == meal]
+            if len(records) == 1 and any(word in str(records[0].get("name", "")) for word in ("蛋白粉", "牛奶")):
+                continue  # These already have the standard portion presets above.
+            if records:
+                snack_days.append({"date": day.get("date") or day.get("datestr"), "foods": {"records": records}})
+    choices = history_choices({"res": {"days": snack_days}}, today or date.today())["dinner"]
+    for i, item in enumerate(choices):
+        result.append({"id": f"snack-{i}", "label": choice_title(item["foods"], i), "foods": item["foods"]})
+    return result
 
 
 def snack_meal_type(hour: int) -> str:
@@ -94,7 +106,7 @@ def build_form(config: dict, diet: dict, today: date, persist: bool = True) -> t
     nonce = uuid.uuid4().hex
     missing = coach.missing_meals(diet, today)
     choices = history_choices(diet, today)
-    snapshot = {"date": str(today), "choices": choices, "other": other_choices(diet), "other_revision": coach.meta_get("other_revision:" + str(today)), "missing": missing, "owner": config.get("meal_owner_id", ""), "chat": config["chat_id"]}
+    snapshot = {"date": str(today), "choices": choices, "other": other_choices(diet, today), "other_revision": coach.meta_get("other_revision:" + str(today)), "missing": missing, "owner": config.get("meal_owner_id", ""), "chat": config["chat_id"]}
     if not snapshot["owner"]:
         raise ValueError("三餐表单尚未配置记录人")
     cache_key = "meal_card:" + coach.request_id("mealform", str(today), snapshot)
@@ -172,16 +184,40 @@ def parse_custom(config: dict, text: str, meal: str, day: str) -> list:
     raise ValueError("自定义内容暂未解析成功，请稍后重试或选择常吃组合；本次未记录")
 
 
-def feedback_text(label: str, feedback: dict) -> str:
-    def line(title, values):
-        return f"{title}：{values['calories']:.0f} kcal · 蛋白质 {values['protein']:.1f}g · 碳水 {values['carbs']:.1f}g · 脂肪 {values['fat']:.1f}g"
-    lines = [line(label, feedback["meal"]), line("今日累计", feedback["consumed"])]
-    if feedback.get("targets"):
-        lines.append(line("每日目标", feedback["targets"]))
-    else:
-        lines.append("本次未能读取每日目标")
-    lines.append(feedback.get("evaluation", ""))
+def feedback_text(label: str, foods: list) -> str:
+    values = coach._food_totals(foods)
+    lines = [label]
+    for food in foods:
+        name = re.sub(r"（[^）]*）|\([^)]*\)", "", food["name"]).strip()
+        lines.append(f"• {name} {food['amount']:g}{food['unit']}")
+    lines.extend([
+        f"本餐约 {values['calories']:.0f} kcal",
+        f"蛋白质 {values['protein']:.1f}g · 碳水 {values['carbs']:.1f}g · 脂肪 {values['fat']:.1f}g",
+    ])
     return "\n".join(lines)
+
+
+def daily_feedback_text(feedback: dict, total_label: str) -> str:
+    values, targets = feedback["consumed"], feedback.get("targets") or {}
+    lines = [total_label + (" / 每日目标" if targets else "")]
+    for key, label, unit in (("calories", "热量", "kcal"), ("protein", "蛋白质", "g"),
+                             ("carbs", "碳水", "g"), ("fat", "脂肪", "g")):
+        current = f"{values[key]:.0f}" if key == "calories" else f"{values[key]:.1f}"
+        target = f" / {targets[key]:g}" if key in targets else ""
+        lines.append(f"{label}：{current}{target} {unit}")
+    if not targets:
+        lines.append("本次未能读取每日目标")
+    return "\n".join(lines)
+
+
+def form_record_date(value: str, now: datetime) -> date:
+    try:
+        day = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ValueError("卡片日期无效，请让我发送新的饮食记录卡") from None
+    if day == now.date() or (now.hour < 6 and day == now.date() - timedelta(days=1)):
+        return day
+    raise ValueError("卡片可填写至次日06:00前；如需补记更早日期，请发文字说明日期和食物")
 
 
 def submit(event: dict) -> str:
@@ -192,12 +228,16 @@ def submit(event: dict) -> str:
     if not re.fullmatch(r"[a-f0-9]{32}", nonce):
         raise ValueError("无效表单")
     snapshot = json.loads(coach.meta_get("meal_form:" + nonce) or "{}")
-    today = str(date.today())
-    if snapshot.get("date") != today or snapshot.get("owner") != event["sender_id"] or snapshot.get("chat") != event["chat_id"]:
-        raise ValueError("卡片已过期或不属于当前记录人，请使用今天的三餐提醒卡")
+    if snapshot.get("owner") != event["sender_id"] or snapshot.get("chat") != event["chat_id"]:
+        raise ValueError("卡片不存在或不属于当前记录人，请使用自己的饮食记录卡")
+    now = datetime.now().astimezone()
+    record_day = form_record_date(snapshot.get("date"), now)
+    today = record_day.isoformat()  # All queries, writes and dedup use the card date.
     form = event.get("form_value")
     if not isinstance(form, dict):
         raise ValueError("未收到表单内容，请重新选择后提交")
+    submission_id = coach.request_id("form", nonce, form)
+    (coach.DATA_DIR / f"meal-submission-{submission_id}.json").write_text(json.dumps(event, ensure_ascii=False), encoding="utf-8")
     # Serialize different cards too: two forms must not both see an empty meal.
     lock = coach.DATA_DIR / ("meal-submit-" + today + ".lock")
     try:
@@ -207,8 +247,8 @@ def submit(event: dict) -> str:
     try:
         with handle:
             handle.write(today)
-        diet = coach.post_json("https://eatings.xunjiapp.cn/open/food/query_gzip", coach.xunji_food_query_payload(date.today()), "xunji_diet_key")
-        missing = coach.missing_meals(diet, date.today())
+        diet = coach.post_json("https://eatings.xunjiapp.cn/open/food/query_gzip", coach.xunji_food_query_payload(record_day), "xunji_diet_key")
+        missing = coach.missing_meals(diet, record_day)
         pending, notes = {}, []
         for meal, label in MEALS.items():
             text = form.get(meal + "_text", "") or ""
@@ -240,7 +280,7 @@ def submit(event: dict) -> str:
             elif coach.meta_get(f"meal_attempt:{nonce}:other") or coach.meta_get(f"meal_uncertain:{today}:other"):
                 raise ValueError("其他饮食上次提交结果尚未确认，请发文字让我核对")
             else:
-                kind = snack_meal_type(datetime.now().hour)
+                kind = "night-added" if record_day < now.date() else snack_meal_type(now.hour)
                 if other_text.strip():
                     pending["other"] = parse_custom(config, other_text.strip(), kind, today)
                 else:
@@ -249,28 +289,53 @@ def submit(event: dict) -> str:
                         raise ValueError("其他饮食选项无效，请使用最新卡片")
                     foods = [food for key in dict.fromkeys(selected) for food in presets[key]["foods"]]
                     pending["other"] = validate_foods(foods, kind, today)
-        # Finish parsing every selected meal before the first external write.
-        for meal, foods in pending.items():
-            source = f"meal-form:{nonce}:{meal}"
-            payload = coach.DATA_DIR / f"meal-form-{nonce}-{meal}.json"
+        # One submission is one write, not back-to-back per-meal requests.
+        if pending:
+            foods = [food for items in pending.values() for food in items]
+            payload = coach.DATA_DIR / f"meal-form-{nonce}-batch.json"
             payload.write_text(json.dumps({"foods": foods}, ensure_ascii=False), encoding="utf-8")
             captured = io.StringIO()
+        for meal in pending:
             coach.meta_set(f"meal_attempt:{nonce}:{meal}", today)
             coach.meta_set(f"meal_uncertain:{today}:{meal}", nonce)
-            with contextlib.redirect_stdout(captured):
-                code = coach.write_food(payload, source)
+        if pending:
+            for attempt in range(2):
+                try:
+                    with contextlib.redirect_stdout(captured):
+                        code = coach.write_food(payload, f"meal-form:{nonce}:batch")
+                    break
+                except RuntimeError as exc:
+                    if not str(exc).startswith("HTTP 429:"):
+                        raise
+                    if attempt == 0:
+                        match = re.search(r'"retry_after_ms"\s*:\s*(\d+)', str(exc))
+                        delay = min(30, max(1, int(match[1]) / 1000 + 1)) if match else 20
+                        time.sleep(delay)
+                        continue
+                    # A definite rate-limit rejection is safe to try later.
+                    for meal in pending:
+                        coach.meta_set(f"meal_attempt:{nonce}:{meal}", "")
+                        coach.meta_set(f"meal_uncertain:{today}:{meal}", "")
+                    raise ValueError("训记接口暂时限流，本次所选内容未写入；请稍后重新提交") from None
             if code:
                 raise ValueError("本次记录未全部完成，已成功的餐次不会重复；请重试或发文字说明")
+        for meal in pending:
             coach.meta_set(f"meal_done:{nonce}:{meal}", today)
             coach.meta_set(f"meal_uncertain:{today}:{meal}", "")
             if meal == "other":
                 coach.meta_set("other_revision:" + today, nonce)
+        if pending:
             output = captured.getvalue().strip()
             try:
                 feedback = json.loads(output)["feedback"]
-                notes.append(feedback_text(MEALS.get(meal, "其他饮食") + "已记录（沿用历史份量或自定义估算）", feedback))
+                for meal, foods in pending.items():
+                    notes.append(feedback_text(MEALS.get(meal, "其他饮食") + "已记录", foods))
+                total_label = "今日累计" if record_day == now.date() else today + "累计"
+                notes.append(daily_feedback_text(feedback, total_label))
+                if len(pending) == 1 and feedback.get("evaluation"):
+                    notes.append(feedback["evaluation"])
             except (ValueError, KeyError):
-                notes.append(MEALS.get(meal, "其他饮食") + "此前已成功处理，未重复写入")
+                notes.append("所选饮食此前已成功处理，未重复写入")
         return "\n\n".join(notes) if notes else "未选择组合或填写内容，本次未记录。"
     finally:
         lock.unlink(missing_ok=True)
@@ -282,6 +347,7 @@ def main() -> int:
         print(json.dumps({"ok": True, "text": submit(event)}, ensure_ascii=False))
         return 0
     except Exception as exc:
+        (coach.DATA_DIR / "meal-last-error.json").write_text(json.dumps({"time": datetime.now().astimezone().isoformat(), "type": type(exc).__name__, "detail": coach.safe_error_detail(str(exc))}, ensure_ascii=False), encoding="utf-8")
         # Never include HTTP bodies, credentials, or raw model output in a chat.
         message = str(exc) if isinstance(exc, ValueError) else "记录暂未完成，请稍后重试；已成功的餐次不会重复写入。"
         print(json.dumps({"ok": False, "text": message}, ensure_ascii=False))

@@ -3,7 +3,7 @@ import copy
 import json
 from pathlib import Path
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 import coach
@@ -16,6 +16,15 @@ def check():
     with tempfile.TemporaryDirectory() as tmp:
         coach.set_data_dir(Path(tmp))
         today = date.today()
+        boundary = datetime(2021, 1, 1, 5, 59)
+        assert forms.form_record_date("2020-12-31", boundary) == date(2020, 12, 31)
+        assert forms.form_record_date("2021-01-01", boundary) == date(2021, 1, 1)
+        for stamp, now in (("2020-12-31", boundary.replace(hour=6, minute=0)), ("2020-12-30", boundary), ("2021-01-02", boundary)):
+            try:
+                forms.form_record_date(stamp, now)
+                raise AssertionError("expired/future date accepted")
+            except ValueError:
+                pass
         food = {"meal_type": "morning", "name": "测试食物", "amount": 100, "unit": "g", "ntr": {"cal": 100, "protein": 5, "carb": 15, "fat": 2}}
         prior = {"date": str(today - timedelta(days=1)), "foods": {"records": [food]}}
         history = {"res": {"days": [prior]}}
@@ -46,6 +55,8 @@ def check():
         breakfast = [{**food, "name": name} for name in ("茶叶蛋", "鲜牛奶", "香菇青菜包")]
         breakfast.sort(key=forms.breakfast_food_order)
         assert forms.choice_title(breakfast, 0) == "1 · 香菇青菜包＋牛奶＋茶叶蛋"
+        assert forms.choice_title([{**food, "name": "燕麦酸奶碗"}], 0) == "1 · 燕麦酸奶碗"
+        assert forms.choice_title([{**food, "name": "牛奶燕麦粥（照片估算）"}], 0) == "1 · 牛奶燕麦粥"
         assert not any(e["tag"] == "collapsible_panel" for e in fields)
         _, nonce = forms.build_form(config, history, today)
         assert forms.build_form(config, history, today)[1] == nonce
@@ -107,14 +118,46 @@ def check():
                 assert "未重复写入" in forms.submit({**event, "nonce": fresh})
             assert len(writes) == 2
             snapshot = json.loads(coach.meta_get("meal_form:" + fresh))
-            snapshot["date"] = str(today - timedelta(days=1))
+            snapshot["date"] = str(today - timedelta(days=2))
             coach.meta_set("meal_form:" + fresh, json.dumps(snapshot))
             try:
                 forms.submit({**event, "nonce": fresh})
                 raise AssertionError("expired form accepted")
             except ValueError:
                 pass
+        multi_history = {"res": {"days": [{"date": str(today - timedelta(days=1)), "foods": {"records": [{**food, "meal_type": meal} for meal in ("morning", "noon", "night")]}}]}}
+        _, multi_nonce = forms.build_form(config, multi_history, today)
+        multi_event = {**event, "nonce": multi_nonce, "form_value": {meal + "_choice": "0" for meal in forms.MEALS}}
+        with patch.object(coach, "load_config", return_value=config), patch.object(coach, "post_json", return_value=multi_history), patch.object(coach, "write_food", side_effect=write) as writer:
+            forms.submit(multi_event)
+            writer.assert_called_once()
+            assert {f["meal_type"] for f in writes[-1][0]["foods"]} == set(forms.MEALS)
+        with coach.db() as conn:
+            conn.execute("delete from meta where key like 'meal_card:%'")
+        _, rate_nonce = forms.build_form(config, multi_history, today)
+        with patch.object(coach, "load_config", return_value=config), patch.object(coach, "post_json", return_value=multi_history), patch.object(coach, "write_food", side_effect=RuntimeError('HTTP 429: {"retry_after_ms":1000}')) as writer, patch.object(forms.time, "sleep") as sleep:
+            try:
+                forms.submit({**multi_event, "nonce": rate_nonce})
+                raise AssertionError("rate limit not reported")
+            except ValueError as exc:
+                assert "限流" in str(exc)
+            assert writer.call_count == 2 and sleep.call_count == 1
+            assert not coach.meta_get(f"meal_uncertain:{today}:lunch")
+            assert not coach.meta_get(f"meal_attempt:{rate_nonce}:lunch")
         extra_history = {"res": {"days": [{"date": str(today - timedelta(days=1)), "foods": {"records": [{**food, "name": "鲜牛奶", "unit": "ml"}, {**food, "name": "测试蛋白粉"}]}}]}}
+        snack_history = copy.deepcopy(extra_history)
+        snack_history["res"]["days"][0]["foods"]["records"].extend([
+            {**food, "meal_type": "noon-added", "name": "苹果"},
+            {**food, "meal_type": "noon-added", "name": "原味酸奶"},
+            {**food, "meal_type": "night-added", "name": "牛奶", "unit": "ml"},
+        ])
+        snacks = forms.other_choices(snack_history, today)
+        assert [item["id"] for item in snacks] == ["protein", "milk", "snack-0"]
+        assert snacks[-1]["label"] == "1 · 苹果＋原味酸奶"
+        snack_card, snack_nonce = forms.build_form(config, snack_history, today)
+        with patch.object(coach, "load_config", return_value=config), patch.object(coach, "post_json", return_value=snack_history), patch.object(coach, "write_food", side_effect=write):
+            assert "其他饮食已记录" in forms.submit({**event, "nonce": snack_nonce, "form_value": {"other_choices": ["snack-0"]}})
+            assert [f["name"] for f in writes[-1][0]["foods"]] == ["苹果", "原味酸奶"]
         extra_card, extra_nonce = forms.build_form(config, extra_history, today)
         extra_fields = extra_card["body"]["elements"][0]["elements"]
         assert any(e["tag"] == "multi_select_static" and len(e["options"]) == 2 for e in extra_fields)
@@ -131,6 +174,19 @@ def check():
             assert forms.build_form(config, extra_history, today)[1] != extra_nonce
         normalized = coach.normalize_food_meal_types([{"meal_type": "夜宵"}])
         assert normalized[0]["meal_type"] == "night-added"
+        past_day = today - timedelta(days=1)
+        past_history = copy.deepcopy(extra_history)
+        past_history["res"]["days"][0]["date"] = str(today - timedelta(days=2))
+        _, past_nonce = forms.build_form(config, past_history, past_day)
+        with patch.object(forms, "datetime", wraps=datetime) as clock, patch.object(coach, "load_config", return_value=config), patch.object(coach, "post_json", return_value=past_history) as query, patch.object(coach, "write_food", side_effect=write):
+            clock.now.return_value = datetime.combine(today, datetime.min.time()).replace(hour=1)
+            receipt = forms.submit({**event, "nonce": past_nonce, "form_value": {"breakfast_choice": "0", "other_choices": ["milk"]}})
+            assert str(past_day) + "累计" in receipt and "今日累计" not in receipt
+            assert query.call_args.args[1]["end_date"] == str(past_day)
+            saved = writes[-1][0]["foods"]
+            assert all(f["date"] == str(past_day) for f in saved)
+            assert any(f["meal_type"] == "night-added" for f in saved)
+            assert forms.submit({**event, "nonce": past_nonce, "form_value": {"breakfast_choice": "0"}}).count("未重复写入") == 1
         bridge = Path(tmp) / "bridge"
         (bridge / "dist").mkdir(parents=True)
         fake = 'var handlers = {};\nconst raw = {}; const formValue = raw?.action?.form_value;'

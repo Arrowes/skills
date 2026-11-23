@@ -81,9 +81,9 @@ if ($WhatIfPreference) {
     }
     [void]$PSCmdlet.ShouldProcess($skillTarget, "Create junction to $skillSource")
     [void]$PSCmdlet.ShouldProcess('lark-channel-bridge', 'Install skill-owned native meal command hook (bridge restart required)')
-    [void]$PSCmdlet.ShouldProcess('BodyCoach-DailyReport', "Register pythonw.exe $dailyArguments (Daily 09:30, StartWhenAvailable)")
+    [void]$PSCmdlet.ShouldProcess('BodyCoach-DailyReport', "Register pythonw.exe $dailyArguments (Daily 09:30 + logon PT2M, Interactive)")
     [void]$PSCmdlet.ShouldProcess('BodyCoach-WeeklyReport', "Register pythonw.exe $weeklyArguments (Sunday 23:00, StartWhenAvailable)")
-    [void]$PSCmdlet.ShouldProcess('BodyCoach-MealReminder', "Register pythonw.exe $mealArguments (Daily 23:30)")
+    [void]$PSCmdlet.ShouldProcess('BodyCoach-MealReminder', "Register pythonw.exe $mealArguments (Daily 23:00)")
     [void]$PSCmdlet.ShouldProcess('BodyCoach-CardActions', "Register pythonw.exe $cardActionArguments (AtLogOn + PT1M)")
     return
 }
@@ -161,15 +161,18 @@ $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -Ru
 $dailyAction = New-ScheduledTaskAction -Execute $pythonw -Argument $dailyArguments
 $dailyTrigger = New-ScheduledTaskTrigger -Daily -At '09:30'
 $dailyTrigger.EndBoundary = '2099-12-31T23:59:59'
-$dailySettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 5) -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-Register-ScheduledTask -TaskName 'BodyCoach-DailyReport' -Action $dailyAction -Trigger $dailyTrigger -Settings $dailySettings -Principal $principal -Description 'Send the daily private fitness report at 09:30 or after a missed start' -Force | Out-Null
+$dailyLoginTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$dailyLoginTrigger.Delay = 'PT2M'
+$dailyPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+$dailySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 5) -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
+Register-ScheduledTask -TaskName 'BodyCoach-DailyReport' -Action $dailyAction -Trigger @($dailyTrigger, $dailyLoginTrigger) -Settings $dailySettings -Principal $dailyPrincipal -Description 'Send at 09:30 while logged on; check missed daily report two minutes after login' -Force | Out-Null
 
 $weeklyAction = New-ScheduledTaskAction -Execute $pythonw -Argument $weeklyArguments
 $weeklyTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At '23:00'
 Register-ScheduledTask -TaskName 'BodyCoach-WeeklyReport' -Action $weeklyAction -Trigger $weeklyTrigger -Settings $settings -Principal $principal -Description 'Send the weekly private fitness report on Sunday night' -Force | Out-Null
 
 $mealAction = New-ScheduledTaskAction -Execute $pythonw -Argument $mealArguments
-$mealTrigger = New-ScheduledTaskTrigger -Daily -At '23:30'
+$mealTrigger = New-ScheduledTaskTrigger -Daily -At '23:00'
 Register-ScheduledTask -TaskName 'BodyCoach-MealReminder' -Action $mealAction -Trigger $mealTrigger -Settings $settings -Principal $principal -Description 'Remind when a meal record is missing' -Force | Out-Null
 
 $cardActionSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
