@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Send', 'Monitor', 'Test')]
+    [ValidateSet('Send', 'Monitor', 'Test', 'Render')]
     [string]$Mode = 'Send',
     [string]$ConfigPath = (Join-Path $HOME '.lark-channel\automation\config.json')
 )
@@ -152,7 +152,7 @@ function New-ProgressBar {
 }
 
 try {
-    Remove-OldLogEntries
+    if ($Mode -ne 'Render') { Remove-OldLogEntries }
     $snapshot = Get-CodexQuota
     $limits = $snapshot.rateLimits
     $primary = $limits.primary
@@ -325,6 +325,12 @@ try {
                 value = [ordered]@{ cmd = if ($Mode -eq 'Test') { 'quota.test.refresh' } else { 'quota.refresh' } }
             }
         )
+    }
+    if ($Mode -eq 'Render') {
+        $card.body.elements = @($card.body.elements | Where-Object { $_.tag -ne 'button' })
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $card | ConvertTo-Json -Depth 20 -Compress
+        exit 0
     }
     $cardJson = $card | ConvertTo-Json -Depth 20 -Compress
 

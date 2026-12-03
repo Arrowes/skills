@@ -33,6 +33,10 @@
 
 关机卡在每天 `00:30、01:00、01:30` 发送。“今晚不关”取消当天后续提醒及已安排的关机；若 01:30 仍未回应，则在 bridge 可用且卡片发送成功时安排 01:45 自动关机。“立即关机”带二次确认，历史卡仍可使用；点击后原按钮显示“正在关机…”，5 秒后恢复，再执行强制关机。
 
+## 私聊查询额度
+
+运行 `Install-QuotaCommand.ps1` 并重启 bridge 后，获准访问 bridge 的用户可以在各自的飞书私聊中单独发送 `/quota`。bridge 用 `Quota.ps1` 读取所连接的 Codex 账号额度，并在发起查询的私聊回复卡片，全程不创建模型会话。npm 更新 bridge 后需重新运行安装器；原文件备份保存在 `~/.lark-channel/automation/quota-command-backups/`。
+
 ## Token 与安全边界
 
 定时和按钮路径不创建模型会话：额度通过 `codex app-server --stdio` 的 `account/rateLimits/read` 获取，飞书消息由 `lark-cli` 发送，按钮只写入固定 `cmd` 并由本地脚本处理。卡片不要添加 `__bridge_cb: true`，否则点击会转给 Agent 并产生模型调用。
