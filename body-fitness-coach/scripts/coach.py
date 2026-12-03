@@ -1357,9 +1357,20 @@ MI_CARDIO = {
 }
 
 
+MI_ACTIVITY_LABELS = {"strength_training": "力量训练", "free_training": "自由训练", "squash": "壁球"}
+
+
+def mi_workout_label(activity_type: str) -> str:
+    if activity_type in MI_CARDIO:
+        return MI_CARDIO[activity_type][2]
+    return MI_ACTIVITY_LABELS.get(activity_type, f"运动（{activity_type}）")
+
+
 def fitness_workouts(mi: dict[str, Any]) -> list[dict[str, Any]]:
     workouts = mi.get("data", {}).get("query_workouts", {}).get("data", {}).get("workouts", [])
-    return [w for w in workouts if isinstance(w, dict) and str(w.get("activity_type", "")).lower() not in {"esports", "esport"}]
+    return [w for w in workouts if isinstance(w, dict)
+            and isinstance(w.get("activity_type"), str) and w["activity_type"].strip()
+            and w["activity_type"].strip().lower() not in {"esports", "esport"}]
 
 
 def mi_workouts_for_day(mi: dict[str, Any], day: date) -> list[dict[str, Any]]:
@@ -1368,7 +1379,6 @@ def mi_workouts_for_day(mi: dict[str, Any], day: date) -> list[dict[str, Any]]:
         workout for workout in workouts
         if isinstance(workout, dict)
         and workout.get("workout_id")
-        and workout.get("activity_type") in (*MI_CARDIO, "strength_training", "free_training")
         and _record_date(workout.get("start_at")) == day
     ]
 
@@ -1380,9 +1390,7 @@ def workout_brief(mi: dict[str, Any], day: date, free_label: str = "自由活动
         if not isinstance(workout, dict) or _record_date(workout.get("start_at")) != day:
             continue
         activity_type = workout.get("activity_type")
-        if activity_type not in MI_CARDIO and activity_type not in ("free_training", "strength_training"):
-            continue
-        label = MI_CARDIO[activity_type][2] if activity_type in MI_CARDIO else ("力量训练" if activity_type == "strength_training" else free_label)
+        label = free_label if activity_type == "free_training" else mi_workout_label(activity_type)
         details = []
         if isinstance(workout.get("duration_minutes"), (int, float)):
             details.append(f"{workout['duration_minutes']:.0f}分钟")
@@ -1442,7 +1450,7 @@ def daily_training_recommendation(today: date, mi: dict[str, Any], xunji: dict[s
 
     fixed = initial_week_plan().get("周" + "一二三四五六日"[today.weekday()])
     recent_labels = [
-        MI_CARDIO.get(str(workout.get("activity_type")), ("", "", str(workout.get("activity_type") or "运动")))[2]
+        mi_workout_label(str(workout.get("activity_type") or "未分类"))
         for workout in recent_workouts
     ]
     recent_context = "、".join(dict.fromkeys(recent_labels[-3:])) or "无高负荷运动"
@@ -1470,7 +1478,7 @@ def weekly_workout_breakdown(workouts: list[dict[str, Any]]) -> str:
         if str(workout.get("activity_type", "")).lower() in {"esports", "esport"}:
             continue
         activity_type = str(workout.get("activity_type") or "未分类运动")
-        label = MI_CARDIO.get(activity_type, ("", "", "自由训练" if activity_type == "free_training" else activity_type))[2]
+        label = mi_workout_label(activity_type)
         values = grouped.setdefault(label, {"count": 0, "minutes": 0, "distance": 0, "calories": 0})
         values["count"] += 1
         for key, target in (("duration_minutes", "minutes"), ("distance_m", "distance"), ("calories_kcal", "calories")):
@@ -1530,7 +1538,7 @@ def xunji_cardio_record(workout: dict[str, Any], day: date) -> dict[str, Any]:
 
 
 def mi_timed_record(workout: dict[str, Any], day: date) -> dict[str, Any]:
-    label = "力量训练" if workout["activity_type"] == "strength_training" else "自由训练"
+    label = mi_workout_label(workout["activity_type"])
     return {
         "datestr": day.isoformat(), "title": f"小米运动 {label}",
         "start": _epoch_ms(workout["start_at"]), "end": _epoch_ms(workout["end_at"]),

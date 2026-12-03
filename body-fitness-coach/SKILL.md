@@ -24,6 +24,8 @@ Food JSON must contain `foods`; every item needs `meal_type`, `name`, `amount`, 
 
 ## Meal reminder forms
 
+Xiaomi workout types are not a sync whitelist. Exclude esports/esport, but accept new non-empty activity types from Xiaomi workout records automatically. Known cardio keeps its structured metrics; all other types use timed Xunji sessions with the same overlap checks and per-workout dedup as strength/free training. Known names such as squash display as 壁球; unknown types retain their source type in the title, daily/weekly summaries and coaching context. Do not invent action details or misclassify a new type as strength/free training.
+
 Submission receipts list each recorded meal's foods and portions, followed by its estimated calories and macros. Show the day's cumulative intake against targets once at the end, rather than repeating totals for each meal; use the card date for backfilled totals.
 
 The Other multi-select also includes up to five historical snack combinations from the preceding 30 days, ranked by frequency then recency. Group records by date and morning-added/noon-added/night-added meal, keep their saved portions and nutrition, and preserve the standard protein and milk presets. Single milk/protein snack records are represented by those presets. New cards recompute these choices; existing cards retain their original snapshots.

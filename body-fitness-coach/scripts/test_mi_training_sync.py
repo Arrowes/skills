@@ -16,8 +16,16 @@ assert coach.mi_training_conflict(w, [r])
 assert coach.mi_training_conflict(w, [{"start": -1, "end": -1, "movements": [{"exetype": "time"}]}])
 assert not coach.mi_training_conflict(w, [{**r, "start": r["start"] - 7200000, "end": r["end"] - 7200000}])
 assert not coach.mi_training_conflict(w, [])
-for kind in ("free_training", "strength_training"):
+for kind in ("free_training", "strength_training", "squash", "new_sport"):
     assert coach.mi_workouts_for_day({"data": {"query_workouts": {"data": {"workouts": [{**w, "activity_type": kind}]}}}}, day)
+squash = {**w, "activity_type": "squash"}
+assert coach.mi_timed_record(squash, day)["movements"][0]["name"] == "壁球"
+assert "壁球" in coach.workout_brief({"data": {"query_workouts": {"data": {"workouts": [squash]}}}}, day)
+assert "壁球" in coach.weekly_workout_breakdown([squash])
+new_sport = {**w, "workout_id": "new-sport", "activity_type": "new_sport"}
+new_mi = {"data": {"query_workouts": {"data": {"workouts": [new_sport]}}}}
+assert "new_sport" in coach.workout_brief(new_mi, day)
+assert "new_sport" in coach.weekly_workout_breakdown([new_sport])
 with tempfile.TemporaryDirectory() as tmp, patch.object(coach, "STATE_PATH", Path(tmp) / "state.db"):
     with patch.object(coach, "meta_get", return_value="2020-01-01"), patch.object(coach, "post_json") as post:
         post.side_effect = [{"res": {"trains": [r]}}]
@@ -39,4 +47,13 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(coach, "STATE_PATH", Pat
             pass
         else:
             raise AssertionError("failed read must prevent writing")
+        post.side_effect = [{"res": {"trains": []}}, {"success": True}]
+        post.reset_mock()
+        assert coach.sync_mi_workouts(new_mi, day) == "written:1"
+        payload = post.call_args.args[1]
+        assert payload["res"][0]["movements"][0]["exetype"] == "time"
+        assert "new_sport" in payload["res"][0]["title"]
+        assert payload["res"][0]["movements"][0]["sets"] == [{"time": 2400, "done": True}]
+        assert coach.sync_mi_workouts(new_mi, day) == "already_synced"
+        assert post.call_count == 2
 print("mi training sync: timed records, overlap, unknown times, idempotency and failed reads OK")
