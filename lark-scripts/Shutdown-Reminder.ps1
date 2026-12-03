@@ -25,6 +25,7 @@ $env:LARKSUITE_CLI_CONFIG_DIR = [string]$config.larkCliConfigDir
 $env:HTTP_PROXY = [string]$config.proxy
 $env:HTTPS_PROXY = [string]$config.proxy
 $env:NO_PROXY = 'localhost,127.0.0.1,::1'
+. (Join-Path $PSScriptRoot 'Lark-Bot.ps1')
 
 function Write-Log([string]$Message) {
     Add-Content -LiteralPath $logPath -Encoding utf8 -Value "$(Get-Date -Format o) $Message"
@@ -55,7 +56,7 @@ function Test-BridgeReady {
 function Send-Card([string]$CardJson, [string]$IdempotencyKey) {
     $arguments = @('im', '+messages-send', '--as', 'bot', '--chat-id', $chatId, '--msg-type', 'interactive', '--content', $CardJson, '--idempotency-key', $IdempotencyKey, '--format', 'json')
     if ($DryRun) { $arguments += '--dry-run' }
-    $output = & $larkCli @arguments 2>&1
+    $output = Invoke-BoundLarkBot -Arguments $arguments
     if ($LASTEXITCODE -ne 0) { throw "lark-cli exited with code $LASTEXITCODE`: $($output -join ' ')" }
     if ($DryRun) {
         Write-Log 'OK card dry-run'

@@ -27,6 +27,7 @@ $env:LARKSUITE_CLI_CONFIG_DIR = [string]$config.larkCliConfigDir
 $env:HTTP_PROXY = [string]$config.proxy
 $env:HTTPS_PROXY = [string]$config.proxy
 $env:NO_PROXY = 'localhost,127.0.0.1,::1'
+. (Join-Path $PSScriptRoot 'Lark-Bot.ps1')
 
 function Wait-CodexResponse {
     param(
@@ -354,11 +355,7 @@ try {
     }
 
     $key = 'codex-quota-' + $Mode.ToLowerInvariant() + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
-    $env:CODEX_QUOTA_CARD = $cardJson
-    $childCommand = "& '$larkCli' im +messages-send --as bot --user-id '$recipient' --msg-type interactive --content `$env:CODEX_QUOTA_CARD --idempotency-key '$key' --format json"
-    $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childCommand))
-    $sendOutput = & $pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand $encodedCommand 2>&1
-    Remove-Item Env:CODEX_QUOTA_CARD -ErrorAction SilentlyContinue
+    $sendOutput = Invoke-BoundLarkBot -Arguments @('im','+messages-send','--as','bot','--user-id',$recipient,'--msg-type','interactive','--content',$cardJson,'--idempotency-key',$key,'--format','json')
     if ($LASTEXITCODE -ne 0) {
         throw "lark-cli exited with code $LASTEXITCODE`: $($sendOutput -join ' ')"
     }

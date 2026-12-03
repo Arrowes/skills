@@ -113,15 +113,18 @@ function Get-NewCardActions($State, [DateTimeOffset]$NotBefore) {
                 if ($entry.phase -ne 'cardAction' -or $entry.event -ne 'cmd' -or $entry.scope -ne [string]$config.recipientChatId) { continue }
                 $timestamp = [DateTimeOffset]::Parse([string]$entry.ts)
                 if ($timestamp -lt $NotBefore) { continue }
-                $key = "$($entry.ts)|$($entry.msgId)|$($entry.cmd)"
+                # Menu clicks have no source message; card clicks may include one.
+                $messageId = ''
+                if ($entry.PSObject.Properties.Name -contains 'msgId') { $messageId = [string]$entry.msgId }
+                $key = "$($entry.ts)|$messageId|$($entry.cmd)"
                 if (@($State.eventKeys) -contains $key) { continue }
                 if ($entry.cmd -eq 'quota.refresh') {
-                    [pscustomobject]@{ timestamp = $timestamp; key = $key; type = 'quota'; action = ''; commandDate = ''; messageId = [string]$entry.msgId }
+                    [pscustomobject]@{ timestamp = $timestamp; key = $key; type = 'quota'; action = ''; commandDate = ''; messageId = $messageId }
                 }
                 elseif ([string]$entry.cmd -match $pattern) {
                     $today = Get-Date -Format 'yyyyMMdd'
                     if ($Matches.action -eq 'now' -or $Matches.commandDate -eq $today) {
-                        [pscustomobject]@{ timestamp = $timestamp; key = $key; type = 'shutdown'; action = $Matches.action; commandDate = $Matches.commandDate; messageId = [string]$entry.msgId }
+                        [pscustomobject]@{ timestamp = $timestamp; key = $key; type = 'shutdown'; action = $Matches.action; commandDate = $Matches.commandDate; messageId = $messageId }
                     }
                 }
             }
@@ -165,6 +168,14 @@ if ($Mode -eq 'Test') {
 $state = Read-AutomationState
 $startedAt = [DateTimeOffset]::Now
 Write-AutomationLog 'START watcher'
+$authProbeRequest = Join-Path $runtimeDir 'bot-auth-probe.request'
+if (Test-Path -LiteralPath $authProbeRequest) {
+    try {
+        Invoke-Child (Join-Path $PSScriptRoot 'Test-LarkBotAuth.ps1') @()
+        Write-AutomationLog 'OK fresh bot token auth probe'
+    } catch { Write-AutomationLog "ERROR fresh bot token auth probe: $($_.Exception.Message)" }
+    Remove-Item -LiteralPath $authProbeRequest
+}
 while ($true) {
     try {
         $bootKey = Get-BootKey

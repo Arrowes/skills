@@ -31,6 +31,7 @@ $env:LARKSUITE_CLI_CONFIG_DIR = [string]$config.larkCliConfigDir
 $env:HTTP_PROXY = [string]$config.proxy
 $env:HTTPS_PROXY = [string]$config.proxy
 $env:NO_PROXY = 'localhost,127.0.0.1,::1'
+. (Join-Path $PSScriptRoot 'Lark-Bot.ps1')
 
 function Write-Log([string]$Message) {
     Add-Content -LiteralPath $logPath -Encoding utf8 -Value "$(Get-Date -Format o) $Message"
@@ -53,7 +54,7 @@ function Save-State($State) {
 }
 
 function Send-Text([string]$Text, [string]$Key) {
-    $output = & $larkCli im +messages-send --as bot --chat-id $chatId --text $Text --idempotency-key $Key --format json 2>&1
+    $output = Invoke-BoundLarkBot -Arguments @('im','+messages-send','--as','bot','--chat-id',$chatId,'--text',$Text,'--idempotency-key',$Key,'--format','json')
     if ($LASTEXITCODE -ne 0) { throw "confirmation send failed: $($output -join ' ')" }
 }
 
@@ -64,7 +65,7 @@ function Set-ShutdownCard([string]$MessageId, [string]$CardJson, [string]$Status
     }
 
     $request = @{ content = $CardJson } | ConvertTo-Json -Compress
-    $output = & $larkCli im messages patch --as bot --message-id $MessageId --data $request --format json 2>&1
+    $output = Invoke-BoundLarkBot -Arguments @('im','messages','patch','--as','bot','--message-id',$MessageId,'--data',$request,'--format','json')
     if ($LASTEXITCODE -ne 0) {
         Write-Log "WARN card-update failed messageId=$MessageId status=$Status output=$($output -join ' ')"
         return $false

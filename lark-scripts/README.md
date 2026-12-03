@@ -33,11 +33,23 @@
 
 关机卡在每天 `00:30、01:00、01:30` 发送。“今晚不关”取消当天后续提醒及已安排的关机；若 01:30 仍未回应，则在 bridge 可用且卡片发送成功时安排 01:45 自动关机。“立即关机”带二次确认，历史卡仍可使用；点击后原按钮显示“正在关机…”，5 秒后恢复，再执行强制关机。
 
-## 私聊查询额度
+## Token 与安全边界
+
+后台额度和关机消息默认仍用当前 profile 的 lark-cli。当取应用令牌明确失败为 `invalid_client / 20140` 时，`Lark-Bot.ps1` 使用同一 bridge 凭据提供器和官方自建应用令牌接口恢复发送；不切换 profile、不重新绑定、不落盘密钥或令牌。其他错误直接返回。恢复仅支持原有机器人消息发送和卡片更新，发送保留幂等键。`Test-LarkBotAuth.ps1` 可只读取全新令牌并校验；加 `-SendTestCard` 会发送按钮禁用的测试卡，不执行关机。
+
+### 输入框上方的事件菜单
+
+运行 `Install-MenuEvents.ps1` 并重启 bridge，在飞书开发者后台订阅长连接事件 `application.bot.menu_v6`，配置三个悬浮菜单，响应动作均选“推送事件”，然后保存发布：
+
+| 菜单名称 | event_key |
+| --- | --- |
+| 查询额度 | `codex.quota` |
+| /config | `codex.config` |
+| /help | `codex.help` |
+
+点击不会发送命令文字，不创建模型会话。菜单适配器只接受配置用户和当前应用的上述三个键，复用原有卡片命令分派及管理员权限检查。额度仍经同一 `quota.refresh` 后台路径。菜单配置需在飞书后台完成；安装本地适配器不会自动创建菜单或订阅事件。更新 npm bridge 后重跑安装器，备份在 `~/.lark-channel/automation/menu-event-backups/`。
 
 运行 `Install-QuotaCommand.ps1` 并重启 bridge 后，获准访问 bridge 的用户可以在各自的飞书私聊中单独发送 `/quota`。bridge 用 `Quota.ps1` 读取所连接的 Codex 账号额度，并在发起查询的私聊回复卡片，全程不创建模型会话。npm 更新 bridge 后需重新运行安装器；原文件备份保存在 `~/.lark-channel/automation/quota-command-backups/`。
-
-## Token 与安全边界
 
 定时和按钮路径不创建模型会话：额度通过 `codex app-server --stdio` 的 `account/rateLimits/read` 获取，飞书消息由 `lark-cli` 发送，按钮只写入固定 `cmd` 并由本地脚本处理。卡片不要添加 `__bridge_cb: true`，否则点击会转给 Agent 并产生模型调用。
 
