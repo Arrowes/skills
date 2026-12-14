@@ -39,7 +39,8 @@ Preserve `~/.local/state/late-night-guard/state.json` during upgrades so calibra
 - After darkness, monitor for relighting for 15 minutes.
 - `延迟15分` stops the alarm and delays for 15 minutes, capped at three uses per ISO week and never beyond 01:00.
 - `取消今晚` ends the current night's session, capped at one use per ISO week.
-- Alarm audio ramps from low to full volume over roughly 30 seconds; vibration begins after 12 seconds.
+- These actions appear in the expanded preparation, alarm, and recheck notifications while their respective quotas are available.
+- The classic alarm ramps from low to full volume over five minutes. Vibration begins after 12 seconds.
 - Notification/API failure must not terminate the core daemon. The script restarts Termux:API and retries once.
 
 ## Verification and Operations

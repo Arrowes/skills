@@ -236,7 +236,7 @@ def quota_text(day: date, state: dict | None = None) -> str:
     return f"延迟剩{remaining}次，{cancel}"
 
 
-def notify_prepare(delayed: bool = False) -> None:
+def notify_prepare(delayed: bool = False, *, monitoring: bool = False) -> None:
     day = datetime.now().date()
     state = load_state()
     args = [
@@ -253,6 +253,8 @@ def notify_prepare(delayed: bool = False) -> None:
         until = delay_until(day, state)
         label = until.strftime("%H:%M") if until else "稍后"
         args += ["--content", f"已延迟至{label}；{quota_text(day, state)}；01:00停止"]
+    elif monitoring:
+        args += ["--content", f"正在复查灯光；{quota_text(day, state)}；01:00停止"]
     else:
         args += ["--content", f"00:30检测；{quota_text(day, state)}；01:00停止"]
     add_action_buttons(args, day, state)
@@ -303,8 +305,11 @@ def start_alarm_notification(reason: str, day: date | None = None) -> None:
     best_effort(*args, timeout=8)
 
 
+ALARM_RAMP_SECONDS = 300
+
+
 def alarm_level(elapsed: float) -> int:
-    return min(15, 2 + int(max(0.0, elapsed) // 4) * 2)
+    return min(15, 2 + int(max(0.0, elapsed) * 13 / ALARM_RAMP_SECONDS))
 
 
 def alarm_pulse(elapsed: float) -> None:
@@ -339,6 +344,8 @@ def session_stop_reason(day: date) -> str | None:
 
 def alarm_until_dark(initial_reason: str, day: date | None = None) -> str:
     print(f"{datetime.now().isoformat(timespec='seconds')} ALARM {initial_reason}", flush=True)
+    if day is not None:
+        remove_notification(PREP_NOTIFICATION_ID)
     start_alarm_notification(initial_reason, day)
     dark_streak = 0
     next_pulse = 0.0
@@ -353,6 +360,8 @@ def alarm_until_dark(initial_reason: str, day: date | None = None) -> str:
         if now >= next_pulse:
             alarm_pulse(now - started)
             next_pulse = now + 4.0
+            if now < started + ALARM_RAMP_SECONDS:
+                next_pulse = min(next_pulse, started + ALARM_RAMP_SECONDS)
         sample = read_sample()
         if valid_dark(sample):
             dark_streak += 1
@@ -380,26 +389,38 @@ def monitor_guard(day: date, *, persist: bool = True) -> None:
         if persist:
             update_state(guard_until=guard_until.isoformat(timespec="seconds"))
 
+    pending_notice = persist
+    paused_until = None
     while datetime.now() < guard_until:
-        if persist and session_stop_reason(day) in {"cancel", "cutoff"}:
-            break
+        if persist:
+            reason = session_stop_reason(day)
+            if reason in {"cancel", "cutoff"}:
+                break
+            if reason == "delay":
+                until = delay_until(day)
+                if until is not None and until > datetime.now():
+                    if until != paused_until:
+                        paused_until = until
+                        guard_until = min(
+                            until + timedelta(seconds=GUARD_SECONDS),
+                            datetime.combine(day, CUTOFF_TIME),
+                        )
+                        update_state(guard_until=guard_until.isoformat(timespec="seconds"))
+                    pending_notice = True
+                    time.sleep(min(2.0, max(0.0, (until - datetime.now()).total_seconds())))
+                    continue
+            if pending_notice:
+                notify_prepare(monitoring=True)
+                pending_notice = False
         is_dark, sample = classify_dark()
         if not is_dark:
             result = alarm_until_dark(sensor_reason(sample), day if persist else None)
             if result == "delay":
-                until = delay_until(day)
-                if until:
-                    guard_until = min(
-                        until + timedelta(seconds=GUARD_SECONDS),
-                        datetime.combine(day, CUTOFF_TIME),
-                    )
-                    if persist:
-                        update_state(guard_until=guard_until.isoformat(timespec="seconds"))
-                    while datetime.now() < until:
-                        time.sleep(min(5.0, (until - datetime.now()).total_seconds()))
+                pending_notice = persist
                 continue
             if result in {"cancel", "cutoff"}:
                 break
+            pending_notice = persist
             guard_until = datetime.now() + timedelta(seconds=GUARD_SECONDS)
             if persist:
                 update_state(guard_until=guard_until.isoformat(timespec="seconds"))
@@ -590,8 +611,11 @@ def self_test() -> None:
     assert weekly_delay_count(date(2026, 9, 14), {}) == 0
     assert weekly_delay_count(date(2026, 9, 14), {"delay_week": "2026-W38", "delay_count": 2}) == 2
     assert alarm_level(0) == 2
-    assert alarm_level(12) == 8
-    assert alarm_level(30) == 15
+    assert alarm_level(23) == 2
+    assert alarm_level(24) == 3
+    assert alarm_level(299.99) == 14
+    assert alarm_level(300) == 15
+    assert alarm_level(900) == 15
     print("PASS: late-night guard logic")
 
 
